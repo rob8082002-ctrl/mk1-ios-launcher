@@ -1,0 +1,137 @@
+diff --git a/dm/ios/Sources/Launcher.swift b/dm/ios/Sources/Launcher.swift
+index f2cb6c1..89a47bf 100644
+--- a/dm/ios/Sources/Launcher.swift
++++ b/dm/ios/Sources/Launcher.swift
+@@ -95,6 +95,9 @@ private struct LauncherView: View {
+     @ObservedObject var m: LauncherModel
+     let play: () -> Void
+     @State private var memory = os_proc_available_memory()
++    private let mk1 = MK1LauncherInfo(metadata: Bundle.main.infoDictionary ?? [:])
++    @Environment(\.scenePhase) private var scenePhase
++    @State private var mk1Runtime = MK1RuntimeReadiness.unavailable
+ 
+     var body: some View {
+         GeometryReader { geometry in
+@@ -105,15 +108,22 @@ private struct LauncherView: View {
+                             .clipShape(RoundedRectangle(cornerRadius: 22))
+                             .accessibilityHidden(true)
+                     }
+-                    Text((info("CFBundleDisplayName") as? String) ?? "Game")
++                    Text(mk1.enabled ? mk1.title : ((info("CFBundleDisplayName") as? String) ?? "Game"))
+                         .font(.title.weight(.bold)).multilineTextAlignment(.center)
+-                    Text("Version \((info("CFBundleShortVersionString") as? String) ?? "")")
++                    Text(mk1.enabled ? mk1.versionLabel : "Version \((info("CFBundleShortVersionString") as? String) ?? "")")
+                         .font(.callout).foregroundStyle(.secondary)
+                     playButton
+                 }
+                 .padding(16)
+                 .frame(width: geometry.size.width / 3, height: geometry.size.height)
+                 List {
++                    if mk1.enabled {
++                        Section("Local runtime") {
++                            Text(mk1RuntimeMessage)
++                                .foregroundStyle(.secondary)
++                            Button("Check again", action: refreshMK1Runtime)
++                        }
++                    }
+                     ForEach(m.sections, id: \.self) { section in
+                         let rows = m.rows(in: section)
+                         if !rows.isEmpty {
+@@ -143,6 +153,10 @@ private struct LauncherView: View {
+             }
+         }
+         .preferredColorScheme(.dark)
++        .onAppear(perform: refreshMK1Runtime)
++        .onChange(of: scenePhase) { _, phase in
++            if phase == .active { refreshMK1Runtime() }
++        }
+         .task {
+             while !Task.isCancelled {
+                 memory = os_proc_available_memory()
+@@ -152,10 +166,37 @@ private struct LauncherView: View {
+     }
+ 
+     @ViewBuilder var playButton: some View {
+-        let button = Button(action: play) { Text("Play").font(.title3.weight(.semibold)).frame(maxWidth: 220) }.controlSize(.large)
++        let button = Button(action: playIfReady) {
++            Text("Play").font(.title3.weight(.semibold)).frame(maxWidth: 220)
++        }
++        .controlSize(.large)
++        .disabled(mk1.enabled && mk1Runtime != .ready)
+         if #available(iOS 26.0, *) { button.buttonStyle(.glassProminent) } else { button.buttonStyle(.borderedProminent) }
+     }
+ 
++    private var mk1RuntimeMessage: String {
++        switch mk1Runtime {
++        case .missing: return "Place romfs.img in this app’s Documents folder, then check again."
++        case .empty: return "Documents/romfs.img is empty. Finish transferring the file and check again."
++        case .unavailable: return "This app could not read Documents/romfs.img."
++        case .ready: return "Documents/romfs.img is present and readable."
++        }
++    }
++
++    private func refreshMK1Runtime() {
++        guard mk1.enabled else { return }
++        guard let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
++            mk1Runtime = .unavailable
++            return
++        }
++        mk1Runtime = MK1RuntimeReadiness.check(in: documents)
++    }
++
++    private func playIfReady() {
++        refreshMK1Runtime()
++        if !mk1.enabled || mk1Runtime == .ready { play() }
++    }
++
+     private func appIcon() -> UIImage? {
+         if let i = UIImage(named: "AppIcon") { return i }
+         guard let icons = info("CFBundleIcons") as? [String: Any], let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
+diff --git a/dm/ios/Sources/MK1LauncherReadiness.swift b/dm/ios/Sources/MK1LauncherReadiness.swift
+new file mode 100644
+index 0000000..ab6a8dc
+--- /dev/null
++++ b/dm/ios/Sources/MK1LauncherReadiness.swift
+@@ -0,0 +1,42 @@
++import Foundation
++
++struct MK1LauncherInfo {
++    let enabled: Bool
++    let title: String
++    let versionLabel: String
++
++    init(metadata: [String: Any]) {
++        enabled = metadata["MK1ExternalRuntimeRequired"] as? Bool == true
++        title = Self.label(metadata["CFBundleDisplayName"]) ?? "Mortal Kombat 1"
++        let version = Self.label(metadata["CFBundleShortVersionString"]) ?? "Unknown"
++        let build = Self.label(metadata["CFBundleVersion"]) ?? "Unknown"
++        versionLabel = "Game \(version) · Build \(build)"
++    }
++
++    private static func label(_ value: Any?) -> String? {
++        guard let text = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
++              !text.isEmpty else { return nil }
++        return text
++    }
++}
++
++enum MK1RuntimeReadiness: Equatable {
++    case missing, empty, unavailable, ready
++
++    static func check(in documents: URL, fileManager: FileManager = .default) -> Self {
++        let image = documents.appendingPathComponent("romfs.img", isDirectory: false)
++        do {
++            let attributes = try fileManager.attributesOfItem(atPath: image.path)
++            guard attributes[.type] as? FileAttributeType == .typeRegular,
++                  let size = attributes[.size] as? NSNumber else { return .unavailable }
++            guard size.uint64Value > 0 else { return .empty }
++            return fileManager.isReadableFile(atPath: image.path) ? .ready : .unavailable
++        } catch CocoaError.fileNoSuchFile {
++            return .missing
++        } catch CocoaError.fileReadNoSuchFile {
++            return .missing
++        } catch {
++            return .unavailable
++        }
++    }
++}
